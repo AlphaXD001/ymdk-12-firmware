@@ -1,8 +1,14 @@
-/* USB keyboard plus Vial raw HID for the YMD012 / APM32F103CBT6 pad.
+/* USB keyboard, Vial raw HID, and consumer control for the YMD012 pad.
  * 16 MHz HSE, /2, x9 -> 72 MHz; USB clock 48 MHz.
  * Linked at 0x08004000 so the UF2 bootloader is left in place.
  * Interface 0 is the boot keyboard. Interface 1 is the 32-byte Vial HID.
- * On enumerate it types "hi" once. The keymap lives in RAM.
+ * Interface 2 is consumer control (volume and media). bcdDevice is 0x0101.
+ * On enumerate it types "hi" once. The keymap and macros live in RAM.
+ * Backlight keycodes drive the PB9 LEDs. They are not a HID report.
+ *
+ * This host's Vial sends the older keycode table: Hue + is 0x5CC5 and M0 is
+ * 0x5F12. as_v6_light() and macro_id() accept those and the newer 0x78xx / 0x7700
+ * codes. Only layer 0 is scanned.
  */
 #include <stdint.h>
 
@@ -176,31 +182,36 @@ static void ep_clear_ctr_rx(int ep) {
     USB_EP(ep) = v;
 }
 
-/* BTABLE at 0. EP0 RX 0x40/64, EP0 TX 0x80/64, EP1 TX 0xC0/8, EP2 TX 0xC8/32, EP2 RX 0xE8/32 */
-enum { EP0_RX = 0x40, EP0_TX = 0x80, EP1_TX = 0xC0, EP2_TX = 0xC8, EP2_RX = 0xE8 };
+/* BTABLE at 0. EP0 RX 0x40/64, EP0 TX 0x80/64, EP1 TX 0xC0/8,
+ * EP2 TX 0xC8/32, EP2 RX 0xE8/32, EP3 TX 0x108/2. */
+enum { EP0_RX = 0x40, EP0_TX = 0x80, EP1_TX = 0xC0, EP2_TX = 0xC8, EP2_RX = 0xE8, EP3_TX = 0x108 };
 
 static uint8_t address_pending;
 static uint8_t configured;
 static uint8_t ep1_busy;
 static uint8_t ep2_busy;
+static uint8_t ep3_busy;
 static uint8_t ep0_expect_out;
 
 static const uint8_t dev_desc[] = {
     18, 1, 0x00, 0x02, 0, 0, 0, 64,
     0x09, 0x12,       /* VID 0x1209 */
     0x12, 0xD0,       /* PID 0xD012 */
-    0x00, 0x01, 1, 2, 3, 1
+    0x01, 0x01, 1, 2, 3, 1 /* bcdDevice 0x0101 */
 };
 
 static const uint8_t cfg_desc[] = {
-    9, 2, 66, 0, 2, 1, 0, 0x80, 50,
+    9, 2, 91, 0, 3, 1, 0, 0x80, 50,
     9, 4, 0, 0, 1, 0x03, 1, 1, 0,
     9, 0x21, 0x11, 0x01, 0, 1, 0x22, 63, 0,
     7, 5, 0x81, 3, 8, 0, 10,
     9, 4, 1, 0, 2, 0x03, 0, 0, 0,
     9, 0x21, 0x11, 0x01, 0, 1, 0x22, 34, 0,
     7, 5, 0x82, 3, 32, 0, 1,
-    7, 5, 0x02, 3, 32, 0, 1
+    7, 5, 0x02, 3, 32, 0, 1,
+    9, 4, 2, 0, 1, 0x03, 0, 0, 0,
+    9, 0x21, 0x11, 0x01, 0, 1, 0x22, 23, 0,
+    7, 5, 0x83, 3, 2, 0, 10
 };
 
 static const uint8_t hid_report[] = {
@@ -220,15 +231,25 @@ static const uint8_t raw_report[] = {
     0x75, 0x08, 0x95, 0x20, 0x91, 0x02, 0xC0
 };
 
+/* Consumer page, one 16-bit usage, no report id. Logical max covers media usages. */
+static const uint8_t cons_report[] = {
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01,
+    0x15, 0x00, 0x26, 0xFF, 0x03,
+    0x19, 0x00, 0x2A, 0xFF, 0x03,
+    0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
+    0xC0
+};
+
 static const uint8_t str0[] = { 4, 3, 0x09, 0x04 };
 static const uint8_t str_mfg[] = { 10, 3, 'M', 0, 'T', 0, 'K', 0, 'B', 0 };
 static const uint8_t str_prod[] = { 14, 3, 'Y', 0, 'M', 0, 'D', 0, '0', 0, '1', 0, '2', 0 };
 static const uint8_t str_ser[] = { 10, 3, '0', 0, '0', 0, '0', 0, '1', 0 };
 
 _Static_assert(sizeof dev_desc == 18, "device descriptor");
-_Static_assert(sizeof cfg_desc == 66, "config descriptor");
+_Static_assert(sizeof cfg_desc == 91, "config descriptor");
 _Static_assert(sizeof hid_report == 63, "hid report");
 _Static_assert(sizeof raw_report == 34, "raw hid report");
+_Static_assert(sizeof cons_report == 23, "consumer report");
 
 static void ep0_stall(void) {
     ep_set_stat(0, TX_STALL, RX_STALL, 1, 1);
@@ -262,6 +283,18 @@ static int hid_send(const uint8_t report[8]) {
     pma_u16(10, 8); /* EP1 TX count at BTABLE offset 10 */
     ep1_busy = 1;
     ep_set_stat(1, TX_VALID, 0, 1, 0);
+    return 1;
+}
+
+static int cons_send(uint16_t usage) {
+    if (!configured || ep3_busy) return 0;
+    uint8_t rep[2];
+    rep[0] = (uint8_t)usage;
+    rep[1] = (uint8_t)(usage >> 8);
+    pma_write(EP3_TX, rep, 2);
+    pma_u16(26, 2); /* EP3 TX count at BTABLE offset 26 */
+    ep3_busy = 1;
+    ep_set_stat(3, TX_VALID, 0, 1, 0);
     return 1;
 }
 
@@ -324,10 +357,48 @@ static void keymap_reset(void) {
     }
 }
 
-/* Basic keyboard usages only. Media keycodes such as volume need another report. */
+/* Boot keyboard usages. Media codes 0xA5..0xBE are not keyboard keys.
+ * 0x80 and 0x81 are the alternate volume keys; those go out as consumer too. */
 static uint8_t hid_of(uint16_t kc) {
+    if (kc == 0x80 || kc == 0x81) return 0;
+    if (kc >= 0xA5 && kc <= 0xBE) return 0;
     if (kc < 4 || kc > 0xE7) return 0;
     return (uint8_t)kc;
+}
+
+/* QMK media keycodes to Consumer page usages. 0 means not a media key. */
+static const uint16_t cons_from_a8[] = {
+    0x00E2, 0x00E9, 0x00EA, 0x00B5, 0x00B6, 0x00B7, 0x00CD, /* mute vol+ vol- next prev stop play */
+    0x0183, 0x00B8, 0x018A, 0x0192, 0x0194,                   /* select eject mail calc computer */
+    0x0221, 0x0223, 0x0224, 0x0225, 0x0226, 0x0227, 0x022A,   /* browser */
+    0x00B3, 0x00B4, 0x006F, 0x0070                            /* ff rw bright+ bright- */
+};
+
+static uint16_t consumer_of(uint16_t kc) {
+    if (kc == 0x80) return 0x00E9; /* KC__VOLUP */
+    if (kc == 0x81) return 0x00EA; /* KC__VOLDOWN */
+    if (kc < 0xA8 || kc > 0xBE) return 0;
+    return cons_from_a8[kc - 0xA8];
+}
+_Static_assert(sizeof cons_from_a8 / sizeof cons_from_a8[0] == 23, "media map");
+
+/* Vial M0..M15. The buffer is NUL-separated macro strings. */
+#define MACRO_COUNT 16
+#define MACRO_BYTES 512
+#define QK_MACRO 0x7700u
+
+static uint8_t macro_buf[MACRO_BYTES];
+static uint8_t macro_busy;
+
+static int macro_id(uint16_t kc) {
+    /* This PC's Vial still sends the older macro codes, 0x5F12 + n. */
+    if (kc >= 0x5F12u && kc < 0x5F12u + MACRO_COUNT) return (int)(kc - 0x5F12u);
+    if (kc < QK_MACRO || kc >= QK_MACRO + MACRO_COUNT) return -1;
+    return (int)(kc - QK_MACRO);
+}
+
+static void macro_reset(void) {
+    for (int i = 0; i < MACRO_BYTES; i++) macro_buf[i] = 0;
 }
 
 static void map_copy_out(uint8_t *dst, int off, int n) {
@@ -437,15 +508,38 @@ static void via_cmd(uint8_t *msg) {
             map_put(key_off(msg[1], msg[2], msg[3]), (uint16_t)((msg[4] << 8) | msg[5]));
         break;
     case 0x06:
-    case 0x0A:
         keymap_reset();
         break;
+    case 0x0A:
+        keymap_reset();
+        macro_reset();
+        break;
     case 0x0C:
-        msg[1] = 0;
+        msg[1] = MACRO_COUNT;
         break;
     case 0x0D:
-        msg[1] = 0;
-        msg[2] = 0;
+        msg[1] = (uint8_t)(MACRO_BYTES >> 8);
+        msg[2] = (uint8_t)MACRO_BYTES;
+        break;
+    case 0x0E: {
+        int offset = (msg[1] << 8) | msg[2];
+        int size = msg[3];
+        if (size > 28) size = 28;
+        for (int i = 0; i < size; i++)
+            msg[4 + i] = (offset + i < MACRO_BYTES) ? macro_buf[offset + i] : 0;
+        break;
+    }
+    case 0x0F: {
+        int offset = (msg[1] << 8) | msg[2];
+        int size = msg[3];
+        if (size > 28) size = 28;
+        for (int i = 0; i < size; i++) {
+            if (offset + i < MACRO_BYTES) macro_buf[offset + i] = msg[4 + i];
+        }
+        break;
+    }
+    case 0x10:
+        macro_reset();
         break;
     case 0x11:
         msg[1] = MAP_LAYERS;
@@ -484,9 +578,6 @@ static void via_cmd(uint8_t *msg) {
         break;
     case 0x03:
     case 0x0B:
-    case 0x0E:
-    case 0x0F:
-    case 0x10:
         break;
     default:
         msg[0] = 0xFF;
@@ -526,6 +617,7 @@ static void usb_reset(void) {
     configured = 0;
     ep1_busy = 0;
     ep2_busy = 0;
+    ep3_busy = 0;
     address_pending = 0;
     ep0_expect_out = 0;
     USB_DADDR = DADDR_EF; /* address 0, enable */
@@ -540,12 +632,16 @@ static void usb_reset(void) {
     pma_u16(18, 0);
     pma_u16(20, EP2_RX);
     pma_u16(22, 0x4000); /* 32-byte RX: NUM_BLOCK 16, BL_SIZE 0 */
+    pma_u16(24, EP3_TX);
+    pma_u16(26, 0);
     ep_set_type_addr(0, EP_TYPE_CONTROL, 0);
     ep_set_stat(0, TX_NAK, RX_VALID, 1, 1);
     ep_set_type_addr(1, EP_TYPE_INTERRUPT, 1);
     ep_set_stat(1, TX_NAK, 0, 1, 0);
     ep_set_type_addr(2, EP_TYPE_INTERRUPT, 2);
     ep_set_stat(2, TX_NAK, RX_VALID, 1, 1);
+    ep_set_type_addr(3, EP_TYPE_INTERRUPT, 3);
+    ep_set_stat(3, TX_NAK, 0, 1, 0);
 }
 
 static void handle_setup(void) {
@@ -579,6 +675,7 @@ static void handle_setup(void) {
                 ep0_send(s, n, wlen);
             } else if (dtype == 0x22) {
                 if (windex == 1) ep0_send(raw_report, sizeof raw_report, wlen);
+                else if (windex == 2) ep0_send(cons_report, sizeof cons_report, wlen);
                 else ep0_send(hid_report, sizeof hid_report, wlen);
             }
             else ep0_stall();
@@ -661,6 +758,8 @@ static void usb_poll(void) {
                 ep1_busy = 0;
             } else if (ep == 2) {
                 raw_in_done();
+            } else if (ep == 3) {
+                ep3_busy = 0;
             }
         }
     }
@@ -704,9 +803,10 @@ static int dwt_ok;
 
 static int dwt_init(void) {
     DEMCR |= (1u << 24);
+    if (DWT_CTRL & (1u << 25)) return 0; /* NOCYCCNT */
     DWT_CYCCNT = 0;
     DWT_CTRL |= 1u;
-    for (volatile uint32_t i = 0; i < 50u; i++) { }
+    for (volatile uint32_t i = 0; i < 200u; i++) { }
     return DWT_CYCCNT > 10u;
 }
 
@@ -760,20 +860,278 @@ static void ws_byte(uint32_t value) {
     );
 }
 
-static void lights_on(void) {
-    if (!dwt_ok) return;
+/* Used only when the cycle counter is not running. Times assume 72 MHz. */
+static void ws_byte_fallback(uint32_t value) {
+    uint32_t bsrr = GPIOB + 0x10u;
+    __asm volatile (
+        "mov r4, %[val]\n"
+        "lsls r4, r4, #24\n"
+        "movs r5, #8\n"
+        "1:\n"
+        "movs r0, #0x200\n"
+        "str r0, [%[bsrr]]\n"
+        "lsls r4, r4, #1\n"
+        "bcs 3f\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "mov r0, #0x02000000\n"
+        "str r0, [%[bsrr]]\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "b 5f\n"
+        "3:\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\n"
+        "mov r0, #0x02000000\n"
+        "str r0, [%[bsrr]]\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+        "5:\n"
+        "subs r5, r5, #1\n"
+        "bne 1b\n"
+        :
+        : [val] "r"(value), [bsrr] "r"(bsrr)
+        : "r0", "r4", "r5", "cc", "memory"
+    );
+}
+
+static void ws_send(uint32_t value) {
+    if (dwt_ok) ws_byte(value);
+    else ws_byte_fallback(value);
+}
+
+/* Solid color on the 16 PB9 LEDs. hue 0..23, sat 0..8, val 0..8.
+ * Boot is full red so a working string cannot be missed. */
+static uint8_t light_on = 1;
+static uint8_t light_hue;
+static uint8_t light_sat = 8;
+static uint8_t light_val = 8;
+static uint8_t light_pat; /* 0 solid, 1 rainbow, 2 red/green, 3 white */
+static uint8_t breath_on;
+static uint8_t breath_pos;
+static int8_t breath_dir = 1;
+static uint8_t breath_speed = 4;
+static uint32_t breath_next;
+static uint8_t force_on;
+static uint8_t force_r, force_g, force_b;
+
+static uint8_t level_byte(uint8_t val) {
+    uint16_t v = (uint16_t)val * 36u;
+    if (v > 255u) v = 255u;
+    return (uint8_t)v;
+}
+
+static void hsv_grb(uint8_t hue, uint8_t sat, uint8_t val, uint8_t *g, uint8_t *r, uint8_t *b) {
+    uint8_t sector = (uint8_t)((hue % 24u) / 4u);
+    uint8_t frac = (uint8_t)((hue % 24u) % 4u);
+    uint16_t v = level_byte(val);
+    uint16_t c = (uint16_t)(v * sat / 8u);
+    uint16_t m = (uint16_t)(v - c);
+    uint16_t x = (uint16_t)(c * frac / 3u);
+    uint16_t rr = 0, gg = 0, bb = 0;
+    if (sector == 0) { rr = c; gg = x; }
+    else if (sector == 1) { rr = (uint16_t)(c - x); gg = c; }
+    else if (sector == 2) { gg = c; bb = x; }
+    else if (sector == 3) { gg = (uint16_t)(c - x); bb = c; }
+    else if (sector == 4) { rr = x; bb = c; }
+    else { rr = c; bb = (uint16_t)(c - x); }
+    *r = (uint8_t)(rr + m);
+    *g = (uint8_t)(gg + m);
+    *b = (uint8_t)(bb + m);
+}
+
+static uint8_t shown_val(void) {
+    if (!light_on) return 0;
+    if (!breath_on) return light_val;
+    uint8_t p = breath_pos;
+    if (p > 8) p = (uint8_t)(16u - p);
+    return p == 0 ? 1 : p;
+}
+
+static void lights_paint(void) {
+    uint8_t val = shown_val();
     gpio_enable(GPIOB);
     pin_mode(GPIOB, 9, 3, 0);
-    pin_set(GPIOB, 9, 0);
-    delay_ms(1);
-    __asm volatile ("cpsid i" ::: "memory");
-    for (int led = 0; led < 16; led++) {
-        ws_byte(24); /* green */
-        ws_byte(8);  /* red */
-        ws_byte(4);  /* blue */
+    for (int pass = 0; pass < 2; pass++) {
+        pin_set(GPIOB, 9, 0);
+        delay_ms(1); /* latch. The data pin has to stay low before a new frame. */
+        __asm volatile ("cpsid i" ::: "memory");
+        for (int led = 0; led < 16; led++) {
+            uint8_t g = 0, r = 0, b = 0;
+            if (force_on) {
+                r = force_r;
+                g = force_g;
+                b = force_b;
+            } else if (val) {
+                uint8_t lv = level_byte(val);
+                if (light_pat == 3) {
+                    g = r = b = lv;
+                } else if (light_pat == 2) {
+                    if (led & 1) r = lv;
+                    else g = lv;
+                } else if (light_pat == 1) {
+                    hsv_grb((uint8_t)((light_hue + (uint8_t)led) % 24u), light_sat, val, &g, &r, &b);
+                } else {
+                    hsv_grb(light_hue, light_sat, val, &g, &r, &b);
+                }
+            }
+            ws_send(g);
+            ws_send(r);
+            ws_send(b);
+        }
+        __asm volatile ("cpsie i" ::: "memory");
     }
-    __asm volatile ("cpsie i" ::: "memory");
     pin_set(GPIOB, 9, 0);
+}
+
+static void lights_solid(uint8_t r, uint8_t g, uint8_t b) {
+    force_on = 1;
+    force_r = r;
+    force_g = g;
+    force_b = b;
+    lights_paint();
+    force_on = 0;
+}
+
+static void light_ensure(void) {
+    light_on = 1;
+    if (light_val == 0) light_val = 4;
+}
+
+static void light_bump(int up) {
+    if (up) {
+        if (!light_on || light_val == 0) { light_on = 1; light_val = 3; }
+        else if (light_val <= 5) light_val = (uint8_t)(light_val + 3u);
+        else light_val = 8;
+    } else if (light_val > 3) {
+        light_val = (uint8_t)(light_val - 3u);
+    } else {
+        light_val = 0;
+        light_on = 0;
+    }
+}
+
+static void light_effect(int up) {
+    light_ensure();
+    breath_on = 0;
+    if (up) light_pat = (uint8_t)((light_pat + 1u) % 4u);
+    else light_pat = (uint8_t)((light_pat + 3u) % 4u);
+}
+
+/* Older Vial lighting codes, confirmed on the wire from this host's Vial:
+ * Hue+ 0x5CC5, Hue- 0x5CC6, Sat+ 0x5CC7, Sat- 0x5CC8, Bright+ 0x5CC9, Bright- 0x5CCA.
+ * 0x5CBB..0x5CD5 is that table's backlight-then-RGB order, mapped onto 0x78xx.
+ */
+static uint16_t as_v6_light(uint16_t kc) {
+    static const uint16_t v5[] = {
+        0x7800, 0x7801, 0x7803, 0x7804, 0x7802, 0x7805, 0x7806,
+        0x7820, 0x7821, 0x7822, 0x7823, 0x7824, 0x7825, 0x7826,
+        0x7827, 0x7828, 0x7829, 0x782A, 0x782B, 0x782C, 0x782D,
+        0x782E, 0x782F, 0x7830, 0x7831, 0x7832, 0x7833
+    };
+    _Static_assert(sizeof v5 / sizeof v5[0] == 27, "v5 light map");
+    if (kc >= 0x5CBBu && kc <= 0x5CD5u) return v5[kc - 0x5CBBu];
+    return kc;
+}
+
+/* Vial backlight / RGB / RGB-matrix keycodes. Returns 1 if this keycode is one of them. */
+static int lights_apply(uint16_t kc) {
+    kc = as_v6_light(kc);
+    if (kc < 0x7800 || kc > 0x784C) return 0;
+    if ((kc > 0x7806 && kc < 0x7820) || (kc > 0x7833 && kc < 0x7840)) return 0;
+
+    if (kc == 0x7800 || kc == 0x7840) { /* BL_ON RM_ON */
+        light_on = 1;
+        light_val = 8;
+        breath_on = 0;
+    } else if (kc == 0x7801 || kc == 0x7841) { /* BL_OFF RM_OFF */
+        light_on = 0;
+        breath_on = 0;
+    } else if (kc == 0x7802 || kc == 0x7820 || kc == 0x7842) { /* BL_TOGG RGB_TOG RM_TOGG */
+        light_on = (uint8_t)!light_on;
+        if (light_on && light_val < 4) light_val = 8;
+    } else if (kc == 0x7803 || kc == 0x7828 || kc == 0x784A) { /* BL_DEC RGB_VAD RM_VALD */
+        breath_on = 0;
+        light_bump(0);
+    } else if (kc == 0x7804 || kc == 0x7827 || kc == 0x7849) { /* BL_INC RGB_VAI RM_VALU */
+        breath_on = 0;
+        light_bump(1);
+    } else if (kc == 0x7805) { /* BL_STEP */
+        breath_on = 0;
+        if (!light_on || light_val >= 8) { light_on = 0; light_val = 0; }
+        else { light_on = 1; light_val = (uint8_t)(light_val + 2u); if (light_val > 8) light_val = 8; }
+    } else if (kc == 0x7806 || kc == 0x782C) { /* BL_BRTG RGB_M_B */
+        light_ensure();
+        breath_on = (uint8_t)!breath_on;
+        breath_pos = 0;
+        breath_dir = 1;
+    } else if (kc == 0x7821 || kc == 0x7843) { /* RGB_MOD RM_NEXT */
+        light_effect(1);
+    } else if (kc == 0x7822 || kc == 0x7844) { /* RGB_RMOD RM_PREV */
+        light_effect(0);
+    } else if (kc == 0x7823 || kc == 0x7845) { /* RGB_HUI RM_HUEU */
+        light_ensure();
+        breath_on = 0;
+        light_pat = 0;
+        light_hue = (uint8_t)((light_hue + 8u) % 24u);
+    } else if (kc == 0x7824 || kc == 0x7846) { /* RGB_HUD RM_HUED */
+        light_ensure();
+        breath_on = 0;
+        light_pat = 0;
+        light_hue = (uint8_t)((light_hue + 16u) % 24u);
+    } else if (kc == 0x7825 || kc == 0x7847) { /* RGB_SAI RM_SATU */
+        light_ensure();
+        breath_on = 0;
+        if (light_sat <= 4) light_sat = (uint8_t)(light_sat + 4u);
+        else light_sat = 8;
+    } else if (kc == 0x7826 || kc == 0x7848) { /* RGB_SAD RM_SATD */
+        light_ensure();
+        breath_on = 0;
+        if (light_sat >= 4) light_sat = (uint8_t)(light_sat - 4u);
+        else light_sat = 0;
+    } else if (kc == 0x7829 || kc == 0x784B) { /* Effect + / speed +. Cycle a visible pattern. */
+        light_effect(1);
+    } else if (kc == 0x782A || kc == 0x784C) { /* Effect - */
+        light_effect(0);
+    } else if (kc == 0x782B) { /* RGB_M_P */
+        light_ensure();
+        breath_on = 0;
+        light_pat = 0;
+    } else if (kc == 0x782D || kc == 0x782E || kc == 0x7832) { /* R SW G */
+        light_ensure();
+        breath_on = 0;
+        light_pat = 1;
+    } else if (kc == 0x782F || kc == 0x7830 || kc == 0x7831) { /* SN K X */
+        light_ensure();
+        breath_on = 0;
+        light_pat = 2;
+    } else if (kc == 0x7833) { /* RGB_M_T */
+        light_ensure();
+        breath_on = 0;
+        light_pat = 3;
+    }
+    lights_paint();
+    breath_next = ms_ticks + (uint32_t)(100u - breath_speed * 10u);
+    return 1;
+}
+
+static void lights_breathe(void) {
+    if (!breath_on || !configured) return;
+    if ((int32_t)(ms_ticks - breath_next) < 0) return;
+    if (breath_dir > 0) {
+        if (breath_pos >= 16) breath_dir = -1;
+        else breath_pos++;
+    } else {
+        if (breath_pos == 0) breath_dir = 1;
+        else breath_pos--;
+    }
+    lights_paint();
+    breath_next = ms_ticks + (uint32_t)(100u - breath_speed * 10u);
 }
 
 /* PB4 is NJTRST until JTAG is turned off. The blank column is on PB4. */
@@ -788,6 +1146,8 @@ static const uint32_t enc_b_port[3] = { GPIOB, GPIOA, GPIOB };
 static const int enc_b_pin[3] = { 5, 1, 13 };
 static uint8_t enc_prev[3];
 static int8_t enc_acc[3];
+static uint8_t enc_event;
+static uint16_t enc_kc;
 
 static const int8_t enc_dir[16] = {
     0, -1, 1, 0,
@@ -813,28 +1173,29 @@ static void matrix_init(void) {
     }
 }
 
-/* One detent returns a character. 0 means no new turn. */
-static uint8_t encoder_poll(void) {
+/* One detent stores the layer-0 keycode, including 0. enc_event is 0 when nothing turned. */
+static void encoder_poll(void) {
+    enc_event = 0;
     for (int i = 0; i < 3; i++) {
         uint8_t s = 0;
         if (pin_get(enc_a_port[i], enc_a_pin[i])) s |= 1u;
         if (pin_get(enc_b_port[i], enc_b_pin[i])) s |= 2u;
         enc_acc[i] += enc_dir[(enc_prev[i] << 2) | s];
         enc_prev[i] = s;
-        if (enc_acc[i] >= 4) {
+        if (enc_acc[i] >= 4 || enc_acc[i] <= -4) {
+            int dir = enc_acc[i] >= 4 ? 0 : 1;
             enc_acc[i] = 0;
-            return hid_of(map_at(enc_off(0, i, 0)));
-        }
-        if (enc_acc[i] <= -4) {
-            enc_acc[i] = 0;
-            return hid_of(map_at(enc_off(0, i, 1)));
+            enc_kc = map_at(enc_off(0, i, dir));
+            enc_event = 1;
+            return;
         }
     }
-    return 0;
 }
 
-static uint8_t scan_key(void) {
-    uint8_t found = 0;
+/* 0xFFFF means nothing is pressed. A blank key (0 or 1) is returned when it is the only press. */
+static uint16_t scan_key(void) {
+    uint16_t found = 0xFFFF;
+    uint16_t blank = 0xFFFF;
     for (int s = 0; s < 3; s++) {
         pin_mode(strobe_port[s], strobe_pin[s], 2, 0);
         pin_set(strobe_port[s], strobe_pin[s], 0);
@@ -842,22 +1203,282 @@ static uint8_t scan_key(void) {
         for (int c = 0; c < 7; c++) {
             if (strobe_port[s] == sense_port[c] && strobe_pin[s] == sense_pin[c]) continue;
             if (!pin_get(sense_port[c], sense_pin[c])) {
-                uint8_t u = hid_of(map_at(key_off(0, s, c)));
-                if (u && !found) found = u;
+                uint16_t kc = map_at(key_off(0, s, c));
+                if (kc > 1 && found == 0xFFFF) found = kc;
+                else if (kc <= 1 && blank == 0xFFFF) blank = kc;
             }
         }
         pullup(strobe_port[s], strobe_pin[s]);
     }
-    return found;
+    return found != 0xFFFF ? found : blank;
 }
 
-static int send_usage(uint8_t usage) {
-    uint8_t rep[8] = { 0 };
-    rep[2] = usage;
+static uint8_t rep_mods;
+static uint8_t rep_keys[6];
+
+static int report_flush(void) {
+    uint8_t rep[8];
+    rep[0] = rep_mods;
+    rep[1] = 0;
+    for (int i = 0; i < 6; i++) rep[2 + i] = rep_keys[i];
     if (!hid_send(rep)) return 0;
     uint32_t start = ms_ticks;
     while (ep1_busy && (ms_ticks - start) < 40u) usb_poll();
     return 1;
+}
+
+static int send_usage(uint8_t usage) {
+    rep_mods = 0;
+    for (int i = 0; i < 6; i++) rep_keys[i] = 0;
+    if (usage >= 0xE0 && usage <= 0xE7) rep_mods = (uint8_t)(1u << (usage - 0xE0));
+    else if (usage) rep_keys[0] = usage;
+    return report_flush();
+}
+
+static int basic_down(uint8_t usage) {
+    if (!usage) return 1;
+    if (usage >= 0xE0 && usage <= 0xE7) {
+        rep_mods |= (uint8_t)(1u << (usage - 0xE0));
+        return report_flush();
+    }
+    for (int i = 0; i < 6; i++) if (rep_keys[i] == usage) return report_flush();
+    for (int i = 0; i < 6; i++) if (!rep_keys[i]) { rep_keys[i] = usage; return report_flush(); }
+    return report_flush();
+}
+
+static int basic_up(uint8_t usage) {
+    if (!usage) return 1;
+    if (usage >= 0xE0 && usage <= 0xE7) {
+        rep_mods &= (uint8_t)~(1u << (usage - 0xE0));
+        return report_flush();
+    }
+    for (int i = 0; i < 6; i++) if (rep_keys[i] == usage) rep_keys[i] = 0;
+    return report_flush();
+}
+
+static int send_consumer(uint16_t usage) {
+    if (!cons_send(usage)) return 0;
+    uint32_t start = ms_ticks;
+    while (ep3_busy && (ms_ticks - start) < 40u) usb_poll();
+    return 1;
+}
+
+/* QMK modified basic keycodes: high byte is the mod mask, low byte is the key. */
+static uint8_t qmk_hid_mods(uint8_t qmk) {
+    uint8_t hid = 0;
+    if (qmk & 0x10) {
+        if (qmk & 0x01) hid |= 0x10;
+        if (qmk & 0x02) hid |= 0x20;
+        if (qmk & 0x04) hid |= 0x40;
+        if (qmk & 0x08) hid |= 0x80;
+    } else {
+        hid = (uint8_t)(qmk & 0x0F);
+    }
+    return hid;
+}
+
+static int key_down(uint16_t kc) {
+    if (kc >= 0x100 && kc <= 0x1FFF) {
+        rep_mods |= qmk_hid_mods((uint8_t)(kc >> 8));
+        if ((uint8_t)kc) return basic_down((uint8_t)kc);
+        return report_flush();
+    }
+    uint8_t hu = hid_of(kc);
+    if (hu) return basic_down(hu);
+    return 1;
+}
+
+static int key_up(uint16_t kc) {
+    if (kc >= 0x100 && kc <= 0x1FFF) {
+        uint8_t extra = qmk_hid_mods((uint8_t)(kc >> 8));
+        if ((uint8_t)kc) basic_up((uint8_t)kc);
+        rep_mods &= (uint8_t)~extra;
+        return report_flush();
+    }
+    uint8_t hu = hid_of(kc);
+    if (hu) return basic_up(hu);
+    return 1;
+}
+
+/* US keyboard characters for the text action in a Vial macro. */
+static uint8_t ascii_usage(uint8_t ch, int *shift) {
+    *shift = 0;
+    if (ch >= 'a' && ch <= 'z') return (uint8_t)(0x04 + ch - 'a');
+    if (ch >= 'A' && ch <= 'Z') { *shift = 1; return (uint8_t)(0x04 + ch - 'A'); }
+    if (ch >= '1' && ch <= '9') return (uint8_t)(0x1E + ch - '1');
+    switch (ch) {
+    case '0': return 0x27;
+    case ' ': return 0x2C;
+    case '\n': case '\r': return 0x28;
+    case '\t': return 0x2B;
+    case '\b': return 0x2A;
+    case 0x1B: return 0x29;
+    case 0x7F: return 0x4C;
+    case '-': return 0x2D;
+    case '=': return 0x2E;
+    case '[': return 0x2F;
+    case ']': return 0x30;
+    case '\\': return 0x31;
+    case ';': return 0x33;
+    case '\'': return 0x34;
+    case '`': return 0x35;
+    case ',': return 0x36;
+    case '.': return 0x37;
+    case '/': return 0x38;
+    case '!': *shift = 1; return 0x1E;
+    case '@': *shift = 1; return 0x1F;
+    case '#': *shift = 1; return 0x20;
+    case '$': *shift = 1; return 0x21;
+    case '%': *shift = 1; return 0x22;
+    case '^': *shift = 1; return 0x23;
+    case '&': *shift = 1; return 0x24;
+    case '*': *shift = 1; return 0x25;
+    case '(': *shift = 1; return 0x26;
+    case ')': *shift = 1; return 0x27;
+    case '_': *shift = 1; return 0x2D;
+    case '+': *shift = 1; return 0x2E;
+    case '{': *shift = 1; return 0x2F;
+    case '}': *shift = 1; return 0x30;
+    case '|': *shift = 1; return 0x31;
+    case ':': *shift = 1; return 0x33;
+    case '"': *shift = 1; return 0x34;
+    case '~': *shift = 1; return 0x35;
+    case '<': *shift = 1; return 0x36;
+    case '>': *shift = 1; return 0x37;
+    case '?': *shift = 1; return 0x38;
+    default: return 0;
+    }
+}
+
+static void macro_wait(uint16_t ms) {
+    uint32_t start = ms_ticks;
+    while ((ms_ticks - start) < ms) usb_poll();
+}
+
+static void macro_char(uint8_t ch) {
+    int shift = 0;
+    uint8_t usage = ascii_usage(ch, &shift);
+    if (!usage) return;
+    uint8_t saved = rep_mods;
+    if (shift) rep_mods |= 0x02;
+    basic_down(usage);
+    macro_wait(35);
+    basic_up(usage);
+    rep_mods = saved;
+    report_flush();
+}
+
+static void macro_step(uint16_t kc, int how) {
+    if (how == 1) {
+        uint16_t cu = consumer_of(kc);
+        if (cu) {
+            send_consumer(cu);
+            macro_wait(10);
+            send_consumer(0);
+            return;
+        }
+        if (macro_id(kc) >= 0) return;
+        if (lights_apply(kc)) return;
+        key_down(kc);
+        macro_wait(35);
+        key_up(kc);
+        return;
+    }
+    uint16_t cu = consumer_of(kc);
+    if (cu) {
+        send_consumer(how == 2 ? cu : 0);
+        return;
+    }
+    if (macro_id(kc) >= 0) return;
+    if (how == 2) {
+        if (!lights_apply(kc)) key_down(kc);
+    } else if (kc < 0x7800 || kc > 0x784C) {
+        key_up(kc);
+    }
+}
+
+static int macro_is_empty(int id) {
+    int skips = id;
+    int i = 0;
+    while (skips > 0 && i < MACRO_BYTES) {
+        if (macro_buf[i++] == 0) skips--;
+    }
+    if (skips != 0 || i >= MACRO_BYTES) return 1;
+    return macro_buf[i] == 0;
+}
+
+static void macro_play(int id) {
+    if (id < 0 || id >= MACRO_COUNT || macro_busy) return;
+    if (macro_buf[MACRO_BYTES - 1] != 0) return;
+    if (macro_is_empty(id)) {
+        macro_char('?');
+        return;
+    }
+    macro_busy = 1;
+    int skips = id;
+    int i = 0;
+    while (skips > 0 && i < MACRO_BYTES) {
+        if (macro_buf[i++] == 0) skips--;
+    }
+    while (skips == 0 && i < MACRO_BYTES) {
+        uint8_t b = macro_buf[i++];
+        if (b == 0) break;
+        if (b != 1) {
+            macro_char(b);
+            continue;
+        }
+        if (i >= MACRO_BYTES) break;
+        uint8_t act = macro_buf[i++];
+        if (act == 0) break;
+        if (act <= 3) {
+            if (i >= MACRO_BYTES) break;
+            macro_step(macro_buf[i++], act);
+        } else if (act == 4) {
+            if (i + 1 >= MACRO_BYTES) break;
+            uint8_t d0 = macro_buf[i++];
+            uint8_t d1 = macro_buf[i++];
+            uint16_t delay = 0;
+            if (d0) delay = (uint16_t)(d0 - 1);
+            if (d1) delay = (uint16_t)(delay + (uint16_t)(d1 - 1) * 255u);
+            macro_wait(delay);
+        } else if (act <= 7) {
+            if (i + 1 >= MACRO_BYTES) break;
+            uint16_t kc = (uint16_t)macro_buf[i] | ((uint16_t)macro_buf[i + 1] << 8);
+            i += 2;
+            if (kc > 0xFF00) kc = (uint16_t)((kc & 0xFF) << 8);
+            macro_step(kc, act - 4);
+        }
+    }
+    macro_busy = 0;
+}
+
+static uint16_t held_kc = 0xFFFF;
+
+static int commit_down(uint16_t kc) {
+    if (kc == 0xFFFF || kc <= 1) return 1;
+    int id = macro_id(kc);
+    if (id >= 0) {
+        macro_play(id);
+        return 1;
+    }
+    uint16_t cu = consumer_of(kc);
+    if (cu) return send_consumer(cu);
+    if (lights_apply(kc)) return 1;
+    return key_down(kc);
+}
+
+static int commit_up(uint16_t kc) {
+    if (kc == 0xFFFF || kc <= 1) return 1;
+    if (macro_id(kc) >= 0) return 1;
+    if (consumer_of(kc)) return send_consumer(0);
+    if ((kc >= 0x5CBBu && kc <= 0x5CD5u) || (kc >= 0x7800 && kc <= 0x784C)) return 1;
+    return key_up(kc);
+}
+
+static void act_tap(uint16_t kc) {
+    if (!commit_down(kc)) return;
+    if (!commit_up(kc)) return;
+    if (held_kc && consumer_of(kc) && consumer_of(held_kc)) send_consumer(consumer_of(held_kc));
 }
 
 int main(void) {
@@ -881,13 +1502,15 @@ int main(void) {
     SYST_CSR = 7u; /* enable, tickint, processor clock */
     matrix_init();
     keymap_reset();
-    lights_on();
+    macro_buf[0] = 'o'; /* M0 types ok before any Save, so playback can be tested */
+    macro_buf[1] = 'k';
+    lights_paint();
     usb_hw_init();
 
     uint8_t phase = 0;
+    uint8_t sweep_i = 0;
     uint8_t saw_config = 0;
     uint32_t next = 0;
-    uint8_t last = 0;
     uint32_t stable = 0;
 
     for (;;) {
@@ -913,21 +1536,42 @@ int main(void) {
 
         if (phase < 4) continue;
 
-        uint8_t turned = encoder_poll();
-        if (turned && !ep1_busy) {
-            if (send_usage(turned)) send_usage(0);
+        /* Red, green, blue, then steady full red. A dark pad through this is the LED string. */
+        if (sweep_i < 4) {
+            if ((int32_t)(ms_ticks - next) < 0) continue;
+            if (sweep_i == 0) lights_solid(255, 0, 0);
+            else if (sweep_i == 1) lights_solid(0, 255, 0);
+            else if (sweep_i == 2) lights_solid(0, 0, 255);
+            else {
+                light_on = 1;
+                light_hue = 0;
+                light_sat = 8;
+                light_val = 8;
+                light_pat = 0;
+                breath_on = 0;
+                lights_paint();
+            }
+            sweep_i++;
+            next = ms_ticks + 400u;
             continue;
         }
 
-        uint8_t now = scan_key();
-        if (now == last) {
+        encoder_poll();
+        if (enc_event) {
+            if (enc_kc > 1) act_tap(enc_kc);
+            continue;
+        }
+
+        uint16_t now = scan_key();
+        if (now == held_kc) {
             stable = ms_ticks;
-        } else if ((ms_ticks - stable) > 15u && !ep1_busy) {
-            if (send_usage(now)) {
-                last = now;
+        } else if ((ms_ticks - stable) > 15u) {
+            if (commit_up(held_kc) && commit_down(now)) {
+                held_kc = now;
                 stable = ms_ticks;
             }
         }
+        lights_breathe();
     }
 }
 
